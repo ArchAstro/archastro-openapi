@@ -19,7 +19,9 @@ import {
 } from "./pydantic-emitter.js";
 import { hoistInlineObjects } from "./inline-object-hoist.js";
 import {
+  inlineResponseFields,
   pythonInlineResponseName,
+  responseAllowsNull,
   pythonResponseTypeExpr,
 } from "./response-type.js";
 import {
@@ -247,15 +249,12 @@ function collectInlineResponses(resources: ResourceDef[]): InlineResponseGroup[]
   const groups: InlineResponseGroup[] = [];
   for (const resource of resources) {
     for (const op of resource.operations) {
-      if (op.rawResponse) continue;
-      if (
-        op.returnType.kind === "object" &&
-        op.returnType.fields.length > 0
-      ) {
+      const fields = inlineResponseFields(op);
+      if (fields) {
         groups.push({
           operationId: op.operationId,
           name: pythonInlineResponseName(resource.className, op.name),
-          fields: op.returnType.fields,
+          fields,
           description: op.returnDescription ?? op.summary,
         });
       }
@@ -318,6 +317,8 @@ function collectOperationTypingImports(
         imports.add("Dict");
       } else if (!responseNameByOpId.has(op.operationId)) {
         collectTypingFromResourceAnnotation(op.returnType, imports);
+      } else if (responseAllowsNull(op.returnType)) {
+        imports.add("Optional");
       }
       if (op.body?.fields) {
         for (const field of op.body.fields) {
@@ -497,9 +498,7 @@ function emitOperation(
   const pythonNames = buildOperationPythonNames(op, resource);
   const params = buildParamList(op, resource, inputNameByOpId, pythonNames);
   const responseName = responseNameByOpId.get(op.operationId);
-  const returnType = op.rawResponse
-    ? "Dict[str, str]"
-    : (responseName ?? typeRefToPythonResourceAnnotation(op.returnType));
+  const returnType = pythonReturnAnnotation(op, responseName);
   const returnAnnotation = returnType;
 
   cb.pyBlock(
@@ -653,9 +652,7 @@ function emitSyncOperation(
   const pythonNames = buildOperationPythonNames(op, resource);
   const params = buildParamList(op, resource, inputNameByOpId, pythonNames);
   const responseName = responseNameByOpId.get(op.operationId);
-  const returnType = op.rawResponse
-    ? "Dict[str, str]"
-    : (responseName ?? typeRefToPythonResourceAnnotation(op.returnType));
+  const returnType = pythonReturnAnnotation(op, responseName);
   const methodName = pythonParameterName(op.name);
   const returnAnnotation = returnType;
 
@@ -994,4 +991,14 @@ function collectTypeRefs(ref: TypeRef, out: Set<string>): void {
       for (const v of ref.variants) collectTypeRefs(v, out);
       break;
   }
+}
+
+/** Return annotation for an operation. A hoisted inline response keeps the
+ *  op's nullability: `Optional[Model]` when the API may return null. */
+function pythonReturnAnnotation(op: OperationDef, responseName: string | undefined): string {
+  if (op.rawResponse) return "Dict[str, str]";
+  if (responseName) {
+    return responseAllowsNull(op.returnType) ? `Optional[${responseName}]` : responseName;
+  }
+  return typeRefToPythonResourceAnnotation(op.returnType);
 }

@@ -1,4 +1,4 @@
-import type { OperationDef, TypeRef } from "../../ast/types.js";
+import type { FieldDef, OperationDef, TypeRef } from "../../ast/types.js";
 import { pascalCase } from "../../utils/naming.js";
 
 /**
@@ -32,6 +32,19 @@ export function unwrapNullability(ref: TypeRef): TypeRef {
     current = current.inner;
   }
   return current;
+}
+
+/**
+ * Fields of an operation's inline (non-$ref) object response, looking
+ * through nullability so a nullable inline object is hoisted like any other.
+ * Undefined for raw responses, refs, and empty objects. Every backend's
+ * inline-response collection must use this so it agrees with the shape
+ * classifier, which also unwraps nullability.
+ */
+export function inlineResponseFields(op: OperationDef): FieldDef[] | undefined {
+  if (op.rawResponse) return undefined;
+  const ret = unwrapNullability(op.returnType);
+  return ret.kind === "object" && ret.fields.length > 0 ? ret.fields : undefined;
 }
 
 /** True when the operation may legally return JSON null. */

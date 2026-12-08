@@ -55,7 +55,8 @@ interface TokenFieldInfo {
 
 export interface AuthParam {
   name: string;       // camelCase param name for the method signature
-  originalName: string; // original snake_case name for the JSON body
+  originalName: string; // original wire name for the query string or JSON body
+  location: "query" | "body" | "path";
   type: string;       // TypeScript type
   required: boolean;
   description?: string;
@@ -100,7 +101,7 @@ export function authMethodName(op: OperationDef): string {
 
   // Check for collision with any input parameter name
   const paramNames = new Set<string>();
-  for (const p of op.queryParams) paramNames.add(camelCase(p.name));
+  for (const p of op.queryParams) paramNames.add(authParamIdentifier(p.name));
   if (op.body?.fields) {
     for (const f of op.body.fields) {
       if (!f.sdkRole) paramNames.add(camelCase(f.name));
@@ -140,25 +141,31 @@ function emitAuthMethod(
   emitAuthMethodDoc(cb, op, sortedParams);
 
   cb.block(`async ${methodName}(${sig}): Promise<${returnType}>`, () => {
-    // Build body object from params
-    if (sortedParams.length > 0) {
-      cb.line("const body: Record<string, unknown> = {};");
-      for (const p of sortedParams) {
-        if (p.required) {
-          cb.line(`body["${p.originalName}"] = ${p.name};`);
-        } else {
-          cb.line(
-            `if (${p.name} !== undefined) body["${p.originalName}"] = ${p.name};`
-          );
-        }
-      }
-      cb.line();
+    // Query params go in the query string; everything else in the JSON body.
+    const queryParams = sortedParams.filter((p) => p.location === "query");
+    const bodyParams = sortedParams.filter((p) => p.location !== "query");
+    if (queryParams.length > 0) {
+      cb.line(
+        "const query: Record<string, string | number | boolean | Array<string | number | boolean> | undefined> = {};"
+      );
+      emitParamAssignments(cb, "query", queryParams);
     }
+    if (bodyParams.length > 0) {
+      cb.line("const body: Record<string, unknown> = {};");
+      emitParamAssignments(cb, "body", bodyParams);
+    }
+    if (sortedParams.length > 0) cb.line();
+
+    const requestOptions = [
+      `method: "${op.method}"`,
+      ...(bodyParams.length > 0 ? ["body"] : []),
+      ...(queryParams.length > 0 ? ["query"] : []),
+    ].join(", ");
 
     cb.line("const data = await this.http.request<Record<string, unknown>>(");
     cb.indent();
     cb.line(`"${op.path}",`);
-    cb.line(`{ method: "${op.method}"${sortedParams.length > 0 ? ", body" : ""} },`);
+    cb.line(`{ ${requestOptions} },`);
     cb.dedent();
     cb.line(");");
 
@@ -181,14 +188,37 @@ function emitAuthMethod(
   });
 }
 
+function emitParamAssignments(
+  cb: CodeBuilder,
+  target: "query" | "body",
+  params: AuthParam[]
+): void {
+  for (const p of params) {
+    if (p.required) {
+      cb.line(`${target}["${p.originalName}"] = ${p.name};`);
+    } else {
+      cb.line(
+        `if (${p.name} !== undefined) ${target}["${p.originalName}"] = ${p.name};`
+      );
+    }
+  }
+}
+
+/** Method-parameter identifier for a query param. Array params use a
+ *  `name[]` wire name (e.g. `fields[]`), which is not a valid identifier. */
+function authParamIdentifier(name: string): string {
+  return camelCase(name.replace(/\[\]$/, ""));
+}
+
 export function extractAuthInputParams(op: OperationDef): AuthParam[] {
   const params: AuthParam[] = [];
 
   // Query params
   for (const p of op.queryParams) {
     params.push({
-      name: camelCase(p.name),
-      originalName: p.name,
+      name: authParamIdentifier(p.name),
+      originalName: p.wireName ?? p.name,
+      location: "query",
       type: typeRefToTSSimple(p.type),
       required: p.required,
       description: p.description,
@@ -202,6 +232,7 @@ export function extractAuthInputParams(op: OperationDef): AuthParam[] {
         params.push({
           name: camelCase(f.name),
           originalName: f.name,
+          location: "body",
           type: typeRefToTSSimple(f.type),
           required: f.required,
           description: f.description,
@@ -216,6 +247,7 @@ export function extractAuthInputParams(op: OperationDef): AuthParam[] {
       params.push({
         name: camelCase(p.name),
         originalName: p.name,
+        location: "path",
         type: "string",
         required: true,
         description: p.description,
@@ -281,6 +313,10 @@ function typeRefToTSSimple(ref: TypeRef): string {
           return "boolean";
       }
       break;
+    case "array": {
+      const item = typeRefToTSSimple(ref.items);
+      return item.includes("|") ? `(${item})[]` : `${item}[]`;
+    }
     case "optional":
       return typeRefToTSSimple(ref.inner);
     case "nullable":

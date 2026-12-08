@@ -67,7 +67,14 @@ export function emitGoAuthFile(
     emitAuthMethod(cb, authOps[i]!, methodNames[i]!, tokenFields, tokensName, spec.schemas);
   }
 
-  return renderGoFile(packageName, ["context"], cb.toString());
+  const usesQuery = authOps.some((op) =>
+    extractGoAuthInputParams(op).some((p) => p.location === "query")
+  );
+  return renderGoFile(
+    packageName,
+    usesQuery ? ["context", "net/url"] : ["context"],
+    cb.toString()
+  );
 }
 
 interface TokenFieldInfo {
@@ -77,6 +84,9 @@ interface TokenFieldInfo {
 export interface GoAuthParam {
   name: string;
   originalName: string;
+  location: "query" | "body" | "path";
+  /** A query param that is an array of strings: `[]string`, nil when absent. */
+  stringList: boolean;
   required: boolean;
   description?: string;
 }
@@ -148,8 +158,14 @@ export function extractGoAuthInputParams(op: OperationDef): GoAuthParam[] {
   const entries: Array<Omit<GoAuthParam, "name">> = [];
 
   for (const p of op.queryParams) {
+    const type = unwrapNullable(p.type);
     entries.push({
-      originalName: p.name,
+      originalName: p.wireName ?? p.name,
+      location: "query",
+      stringList:
+        type.kind === "array" &&
+        type.items.kind === "primitive" &&
+        type.items.type === "string",
       required: p.required,
       description: p.description,
     });
@@ -159,6 +175,8 @@ export function extractGoAuthInputParams(op: OperationDef): GoAuthParam[] {
       if (!f.sdkRole) {
         entries.push({
           originalName: f.name,
+          location: "body",
+          stringList: false,
           required: f.required,
           description: f.description,
         });
@@ -169,6 +187,8 @@ export function extractGoAuthInputParams(op: OperationDef): GoAuthParam[] {
     for (const p of op.pathParams) {
       entries.push({
         originalName: p.name,
+        location: "path",
+        stringList: false,
         required: true,
         description: p.description,
       });
@@ -183,7 +203,7 @@ export function extractGoAuthInputParams(op: OperationDef): GoAuthParam[] {
   ];
   const names = uniqueGoParamNames(
     sorted.map((e) => e.originalName),
-    ["ctx", "a", "body", "data", "err"]
+    ["ctx", "a", "body", "q", "data", "err"]
   );
   return sorted.map((entry, index) => ({ ...entry, name: names[index]! }));
 }
@@ -204,8 +224,10 @@ function emitAuthMethod(
 
   const sig = ["ctx context.Context"];
   for (const p of params) {
-    sig.push(`${p.name} ${p.required ? "string" : "*string"}`);
+    sig.push(`${p.name} ${p.stringList ? "[]string" : p.required ? "string" : "*string"}`);
   }
+  const queryParams = params.filter((p) => p.location === "query");
+  const bodyParams = params.filter((p) => p.location !== "query");
 
   emitDocComment(
     cb,
@@ -215,9 +237,27 @@ function emitAuthMethod(
   cb.block(
     `func (a *AuthClient) ${methodName}(${sig.join(", ")}) (${returnType}, error)`,
     () => {
-      if (params.length > 0) {
+      if (queryParams.length > 0) {
+        // Query params go in the query string, never a GET body.
+        cb.line("q := url.Values{}");
+        for (const p of queryParams) {
+          const key = goString(p.originalName);
+          if (p.stringList) {
+            cb.block(`for _, item := range ${p.name}`, () => {
+              cb.line(`q.Add(${key}, item)`);
+            });
+          } else if (p.required) {
+            cb.line(`q.Add(${key}, ${p.name})`);
+          } else {
+            cb.block(`if ${p.name} != nil`, () => {
+              cb.line(`q.Add(${key}, *${p.name})`);
+            });
+          }
+        }
+      }
+      if (bodyParams.length > 0) {
         cb.line("body := map[string]JSONValue{}");
-        for (const p of params) {
+        for (const p of bodyParams) {
           if (p.required) {
             cb.line(`body[${goString(p.originalName)}] = JSONOf(${p.name})`);
           } else {
@@ -232,7 +272,8 @@ function emitAuthMethod(
         `Method: ${goString(op.method)}`,
         `Path: ${goString(op.path)}`,
       ];
-      if (params.length > 0) specFields.push("Body: body");
+      if (bodyParams.length > 0) specFields.push("Body: body");
+      if (queryParams.length > 0) specFields.push("Query: q");
       cb.line(
         `data, err := fetch[JSONValue](a.http, ctx, requestSpec{${specFields.join(", ")}})`
       );
@@ -263,4 +304,8 @@ function emitAuthMethod(
       cb.line("}, nil");
     }
   );
+}
+
+function unwrapNullable(ref: TypeRef): TypeRef {
+  return ref.kind === "nullable" || ref.kind === "optional" ? unwrapNullable(ref.inner) : ref;
 }
