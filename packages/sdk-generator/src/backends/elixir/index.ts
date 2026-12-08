@@ -1086,12 +1086,21 @@ function emitChannelPush(
 
 function channelTypeSpec(type: TypeRef, inlineName: string): string {
   if (type.kind === "object" && type.fields.length > 0) return `${typeModule(inlineName)}.t()`;
-  if (type.kind === "object") return "ArchAstro.SDK.JSON.object() | :ok";
+  if (type.kind === "object" || isFreeFormObject(type)) return "ArchAstro.SDK.JSON.object() | :ok";
   return typeSpec(type);
 }
 
 function channelTypeDescriptor(type: TypeRef, inlineName: string): string {
-  return type.kind === "object" && type.fields.length > 0 ? `{:ref, ${typeModule(inlineName)}}` : descriptor(type);
+  if (type.kind === "object" && type.fields.length > 0) return `{:ref, ${typeModule(inlineName)}}`;
+  // Phoenix delivers an empty reply as `:ok`; only `{:object, []}` accepts it.
+  if (isFreeFormObject(type)) return "{:object, []}";
+  return descriptor(type);
+}
+
+/** `{type: object}` with no properties parses as a map of unknown values. As
+ *  a channel reply it means the same as `{type: object, properties: {}}`. */
+function isFreeFormObject(type: TypeRef): boolean {
+  return type.kind === "map" && type.valueType.kind === "unknown";
 }
 
 function typeSpec(type: TypeRef): string {

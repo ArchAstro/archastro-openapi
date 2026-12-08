@@ -313,7 +313,11 @@ function renderInputValue(
         ? renderStruct(typeModule(`${fieldName}.Nested`), type.fields, schemas, hoisted, seen)
         : "%{}";
     case "array":
-      return "[]";
+      // One item: a required array param sent empty is the same as omitting
+      // it, which the harness rejects with 422 before the case under test.
+      // A recursive item (Node.children: [Node]) stays empty to terminate.
+      if (type.items.kind === "ref" && seen.has(typeModule(type.items.schema))) return "[]";
+      return `[${renderInputValue(type.items, fieldName, schemas, hoisted, seen)}]`;
     case "union":
       return type.variants.length > 0
         ? renderInputValue(preferredInputVariant(type.variants), fieldName, schemas, hoisted, seen)
@@ -485,7 +489,8 @@ function responsePattern(
       ? `%${inlineObjectModule}{}`
       : emptyObjectPattern;
     case "array": return "items";
-    case "map": return "%{}";
+    // A free-form object reply decodes like an empty object (`:ok` on a channel).
+    case "map": return type.valueType.kind === "unknown" ? emptyObjectPattern : "%{}";
     case "void": return ":ok";
     case "nullable": return "value";
     case "optional": return responsePattern(type.inner, inlineObjectModule, emptyObjectPattern, schemas);

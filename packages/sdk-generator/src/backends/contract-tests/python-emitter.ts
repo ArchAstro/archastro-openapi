@@ -45,11 +45,14 @@ export function emitPythonContractTests(
     const calls = buildMethodCalls(spec, versionSet, "python");
     restCallCount += calls.length;
     const groups = groupByTopLevelResource(calls);
-    const inlineNames = pythonInlineResponseNamesByOpId(versionSet.resources);
+    const names: PythonModelNames = {
+      inline: pythonInlineResponseNamesByOpId(versionSet.resources),
+      unionVariants: unionSchemaVariants(spec),
+    };
 
     for (const [resourceName, resourceCalls] of groups) {
       const filePath = `${testDir}/${versionSet.version}/test_${snakeCase(resourceName)}.py`;
-      files[filePath] = emitResourceTestFile(resourceName, resourceCalls, inlineNames);
+      files[filePath] = emitResourceTestFile(resourceName, resourceCalls, names);
     }
   }
 
@@ -193,7 +196,7 @@ function emitPythonStreamTest(cb: CodeBuilder, call: MethodCallInfo): void {
 function emitResourceTestFile(
   _resourceName: string,
   calls: MethodCallInfo[],
-  inlineNames: ReadonlyMap<string, string>
+  names: PythonModelNames
 ): string {
   const cb = new CodeBuilder("    ");
 
@@ -248,9 +251,9 @@ function emitResourceTestFile(
   cb.line();
 
   for (const call of calls) {
-    emitHappyPathTest(cb, call, inlineNames);
+    emitHappyPathTest(cb, call, names);
     emitErrorTests(cb, call);
-    emitAsyncHappyPathTest(cb, call, inlineNames);
+    emitAsyncHappyPathTest(cb, call, names);
     emitAsyncErrorTests(cb, call);
   }
 
@@ -317,7 +320,7 @@ function buildPythonQueryNameMap(call: MethodCallInfo): Map<string, string> {
 function emitHappyPathTest(
   cb: CodeBuilder,
   call: MethodCallInfo,
-  inlineNames: ReadonlyMap<string, string>
+  names: PythonModelNames
 ): void {
   const testName = buildTestName(call, "success");
   const argStr = buildPythonArgs(call);
@@ -329,7 +332,7 @@ function emitHappyPathTest(
   cb.indent();
   cb.line("client = _client()");
   cb.pyBlock("try", () => {
-    emitResultAssertions(cb, call, methodCall, inlineNames);
+    emitResultAssertions(cb, call, methodCall, names);
   });
   cb.pyBlock("finally", () => {
     cb.line("client.close()");
@@ -350,7 +353,7 @@ function emitResultAssertions(
   cb: CodeBuilder,
   call: MethodCallInfo,
   methodCall: string,
-  inlineNames: ReadonlyMap<string, string>
+  names: PythonModelNames
 ): void {
   cb.line(`result = ${methodCall}`);
   switch (pythonResponseShape(call.operation)) {
@@ -365,11 +368,11 @@ function emitResultAssertions(
       if (responseAllowsNull(call.operation.returnType)) {
         cb.line("assert result is None or isinstance(result, BaseModel)");
         cb.line(
-          `assert result is None or type(result).__name__ == "${modelClassName(call, inlineNames)}"`
+          `assert result is None or ${modelNameCheck(call, names)}`
         );
       } else {
         cb.line("assert isinstance(result, BaseModel)");
-        cb.line(`assert type(result).__name__ == "${modelClassName(call, inlineNames)}"`);
+        cb.line(`assert ${modelNameCheck(call, names)}`);
       }
       if (returnTypeHasDataArray(unwrapNullability(call.operation.returnType))) {
         cb.line(
@@ -408,11 +411,41 @@ function emitResultAssertions(
   }
 }
 
-function modelClassName(call: MethodCallInfo, inlineNames: ReadonlyMap<string, string>): string {
+interface PythonModelNames {
+  /** Hoisted inline-response model name by operationId. */
+  inline: ReadonlyMap<string, string>;
+  /** Variant model names of each union schema (a type alias, not a class). */
+  unionVariants: ReadonlyMap<string, string[]>;
+}
+
+function unionSchemaVariants(spec: SdkSpec): Map<string, string[]> {
+  const variants = new Map<string, string[]>();
+  for (const schema of spec.schemas) {
+    if (!schema.unionType) continue;
+    variants.set(
+      schema.name,
+      schema.unionType.variants.flatMap((v) => (v.kind === "ref" ? [v.schema] : []))
+    );
+  }
+  return variants;
+}
+
+/** Python expression checking the decoded model's class. A union schema is a
+ *  type alias, so the result is one of its variant classes. */
+function modelNameCheck(call: MethodCallInfo, names: PythonModelNames): string {
+  const name = modelClassName(call, names);
+  const variants = names.unionVariants.get(name);
+  if (variants && variants.length > 0) {
+    return `type(result).__name__ in (${variants.map((v) => `"${v}"`).join(", ")})`;
+  }
+  return `type(result).__name__ == "${name}"`;
+}
+
+function modelClassName(call: MethodCallInfo, names: PythonModelNames): string {
   const ret = unwrapNullability(call.operation.returnType);
   if (ret.kind === "ref") return ret.schema;
   return (
-    inlineNames.get(call.operation.operationId) ??
+    names.inline.get(call.operation.operationId) ??
     pythonInlineResponseName(call.resource.className, call.operation.name)
   );
 }
@@ -464,7 +497,7 @@ function emitErrorTests(cb: CodeBuilder, call: MethodCallInfo): void {
 function emitAsyncHappyPathTest(
   cb: CodeBuilder,
   call: MethodCallInfo,
-  inlineNames: ReadonlyMap<string, string>
+  names: PythonModelNames
 ): void {
   const testName = buildAsyncTestName(call, "success");
   const argStr = buildPythonArgs(call);
@@ -477,7 +510,7 @@ function emitAsyncHappyPathTest(
   cb.indent();
   cb.line("client = _async_client()");
   cb.pyBlock("try", () => {
-    emitResultAssertions(cb, call, `await ${methodCall}`, inlineNames);
+    emitResultAssertions(cb, call, `await ${methodCall}`, names);
   });
   cb.pyBlock("finally", () => {
     cb.line("await client.close()");

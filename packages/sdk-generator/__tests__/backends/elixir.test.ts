@@ -1125,3 +1125,37 @@ describe("elixir emission of binary-format application/json responses", () => {
     expect(configs).not.toContain("raw: true");
   });
 });
+
+describe("elixir channel replies and required array samples", () => {
+  it("accepts an empty (:ok) reply for a free-form object reply", () => {
+    const spec = ast();
+    // `{type: object}` with no properties parses as a map of unknown values.
+    spec.channels[0]!.messages.push({
+      event: "test:free_form_reply",
+      params: [],
+      returnType: { kind: "map", keyType: { kind: "primitive", type: "string" }, valueType: { kind: "unknown" } },
+    } as any);
+    const output = Object.values(generateElixir(spec, { outDir: "sdk" })).join("\n");
+    const fn = output.slice(output.indexOf('"test:free_form_reply"') - 400, output.indexOf('"test:free_form_reply"') + 200);
+    expect(fn).toContain("ArchAstro.SDK.JSON.object() | :ok");
+    expect(fn).toContain("{:object, []}");
+    expect(fn).not.toContain("{:map, :unknown}");
+  });
+
+  it("sends one item for a required array query param", () => {
+    const spec = ast();
+    const operation = spec.versions
+      .flatMap((version) => version.resources)
+      .flatMap(function walk(resource): typeof resource[] {
+        return [resource, ...resource.children.flatMap(walk)];
+      })
+      .flatMap((resource) => resource.operations)[0]!;
+    operation.queryParams.push({
+      name: "tags",
+      required: true,
+      type: { kind: "array", items: { kind: "primitive", type: "string" } },
+    });
+    const contracts = Object.values(emitElixirContractTests(spec, "sdk")).join("\n");
+    expect(contracts).toMatch(/tags: \["[^"]+"\]/);
+  });
+});
