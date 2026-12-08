@@ -78,6 +78,8 @@ interface TokenFieldInfo {
 export interface AuthParam {
   name: string;
   originalName: string;
+  location: "query" | "body" | "path";
+  pyType: string;
   required: boolean;
   description?: string;
 }
@@ -148,39 +150,19 @@ function emitAuthMethod(
   const optionalParams = params.filter((p) => !p.required);
   const sortedParams = [...requiredParams, ...optionalParams];
 
-  const sig = sortedParams
-    .map((p) => {
-      if (p.required) return `${p.name}: str`;
-      return `${p.name}: str | None = None`;
-    })
-    .join(", ");
+  const sig = authSignature(sortedParams);
 
   const methodParams = sig ? `self, ${sig}` : "self";
   cb.pyBlock(`async def ${methodName}(${methodParams}) -> ${returnType}`, () => {
     emitAuthDocstring(cb, op, sortedParams);
 
-    // Build body, omitting None optionals
-    if (sortedParams.length > 0) {
-      cb.line("body: dict[str, object] = {}");
-      for (const p of sortedParams) {
-        if (p.required) {
-          cb.line(`body["${p.originalName}"] = ${p.name}`);
-        } else {
-          cb.pyBlock(`if ${p.name} is not None`, () => {
-            cb.line(`body["${p.originalName}"] = ${p.name}`);
-          });
-        }
-      }
-      cb.line();
-    }
+    emitAuthRequestArgs(cb, sortedParams);
 
     cb.line("data = await self._http.request(");
     cb.indent();
     cb.line(`"${op.path}",`);
     cb.line(`method="${op.method}",`);
-    if (sortedParams.length > 0) {
-      cb.line("body=body,");
-    }
+    emitAuthRequestKwargs(cb, sortedParams);
     cb.dedent();
     cb.line(")");
 
@@ -218,38 +200,19 @@ function emitSyncAuthMethod(
   const requiredParams = params.filter((p) => p.required);
   const optionalParams = params.filter((p) => !p.required);
   const sortedParams = [...requiredParams, ...optionalParams];
-  const sig = sortedParams
-    .map((p) => {
-      if (p.required) return `${p.name}: str`;
-      return `${p.name}: str | None = None`;
-    })
-    .join(", ");
+  const sig = authSignature(sortedParams);
   const methodParams = sig ? `self, ${sig}` : "self";
 
   cb.pyBlock(`def ${methodName}(${methodParams}) -> ${returnType}`, () => {
     emitAuthDocstring(cb, op, sortedParams);
 
-    if (sortedParams.length > 0) {
-      cb.line("body: dict[str, object] = {}");
-      for (const p of sortedParams) {
-        if (p.required) {
-          cb.line(`body["${p.originalName}"] = ${p.name}`);
-        } else {
-          cb.pyBlock(`if ${p.name} is not None`, () => {
-            cb.line(`body["${p.originalName}"] = ${p.name}`);
-          });
-        }
-      }
-      cb.line();
-    }
+    emitAuthRequestArgs(cb, sortedParams);
 
     cb.line("data = self._http.request(");
     cb.indent();
     cb.line(`"${op.path}",`);
     cb.line(`method="${op.method}",`);
-    if (sortedParams.length > 0) {
-      cb.line("body=body,");
-    }
+    emitAuthRequestKwargs(cb, sortedParams);
     cb.dedent();
     cb.line(")");
 
@@ -277,7 +240,9 @@ export function extractPythonAuthInputParams(op: OperationDef): AuthParam[] {
 
   for (const p of op.queryParams) {
     entries.push({
-      originalName: p.name,
+      originalName: p.wireName ?? p.name,
+      location: "query",
+      pyType: pyAuthType(p.type),
       required: p.required,
       description: p.description,
     });
@@ -288,6 +253,8 @@ export function extractPythonAuthInputParams(op: OperationDef): AuthParam[] {
       if (!f.sdkRole) {
         entries.push({
           originalName: f.name,
+          location: "body",
+          pyType: "str",
           required: f.required,
           description: f.description,
         });
@@ -299,6 +266,8 @@ export function extractPythonAuthInputParams(op: OperationDef): AuthParam[] {
     for (const p of op.pathParams) {
       entries.push({
         originalName: p.name,
+        location: "path",
+        pyType: "str",
         required: true,
         description: p.description,
       });
@@ -358,4 +327,63 @@ function sanitizeDocstringLine(line: string): string {
   const leading = line.match(/^ */)?.[0] ?? "";
   const body = line.slice(leading.length);
   return `${leading}${sanitizeComment(body)}`;
+}
+
+function authSignature(params: AuthParam[]): string {
+  return params
+    .map((p) => (p.required ? `${p.name}: ${p.pyType}` : `${p.name}: ${p.pyType} | None = None`))
+    .join(", ");
+}
+
+/** Build the `query` and `body` dicts, omitting None optionals. Query params
+ *  go in the query string; body and fallback path params in the JSON body. */
+function emitAuthRequestArgs(cb: CodeBuilder, params: AuthParam[]): void {
+  const groups: Array<["query" | "body", AuthParam[]]> = [
+    ["query", params.filter((p) => p.location === "query")],
+    ["body", params.filter((p) => p.location !== "query")],
+  ];
+  for (const [target, group] of groups) {
+    if (group.length === 0) continue;
+    cb.line(`${target}: dict[str, object] = {}`);
+    for (const p of group) {
+      if (p.required) {
+        cb.line(`${target}["${p.originalName}"] = ${p.name}`);
+      } else {
+        cb.pyBlock(`if ${p.name} is not None`, () => {
+          cb.line(`${target}["${p.originalName}"] = ${p.name}`);
+        });
+      }
+    }
+    cb.line();
+  }
+}
+
+function emitAuthRequestKwargs(cb: CodeBuilder, params: AuthParam[]): void {
+  if (params.some((p) => p.location !== "query")) cb.line("body=body,");
+  if (params.some((p) => p.location === "query")) cb.line("query=query,");
+}
+
+/** Python annotation for an auth query param. Builtin generics only: the auth
+ *  module imports nothing from typing. */
+function pyAuthType(ref: TypeRef): string {
+  switch (ref.kind) {
+    case "primitive":
+      switch (ref.type) {
+        case "integer":
+          return "int";
+        case "float":
+          return "float";
+        case "boolean":
+          return "bool";
+        default:
+          return "str";
+      }
+    case "array":
+      return `list[${pyAuthType(ref.items)}]`;
+    case "optional":
+    case "nullable":
+      return pyAuthType(ref.inner);
+    default:
+      return "str";
+  }
 }

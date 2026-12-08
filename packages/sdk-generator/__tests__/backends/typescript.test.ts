@@ -349,6 +349,43 @@ describe("Zod emitter required unknown fields", () => {
   });
 });
 
+describe("TypeScript auth emitter query params", () => {
+  const output = emitAuthFile({
+    authOperations: [
+      {
+        name: "allowed_auth_methods",
+        operationId: "get_allowed_auth_methods",
+        method: "GET",
+        path: "/api/v1/auth/allowed_auth_methods",
+        summary: "List auth methods",
+        deprecated: false,
+        pathParams: [],
+        queryParams: [
+          {
+            name: "fields[]",
+            wireName: "fields[]",
+            type: { kind: "array", items: { kind: "primitive", type: "string" } },
+            required: false,
+            description: "Return only these fields.",
+          },
+        ],
+        returnType: { kind: "object", fields: [] },
+        errors: [],
+      },
+    ],
+    schemas: [],
+  } as any);
+
+  it("names an array query param with a valid identifier and sends it in the query string", () => {
+    expect(output).toContain(
+      "async allowedAuthMethods(fields?: string[]): Promise<Record<string, unknown>>"
+    );
+    expect(output).toContain('if (fields !== undefined) query["fields[]"] = fields;');
+    expect(output).toContain('{ method: "GET", query },');
+    expect(output).not.toContain("const body");
+  });
+});
+
 describe("TypeScript auth emitter", () => {
   const output = emitAuthFile({
     authOperations: [

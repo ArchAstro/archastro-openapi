@@ -26,7 +26,7 @@ import {
   goParamsStructName,
   goResponseShape,
 } from "./response-type.js";
-import { unwrapNullability } from "../python/response-type.js";
+import { inlineResponseFields, unwrapNullability } from "../python/response-type.js";
 import {
   goFieldType,
   goQueryStringExpr,
@@ -91,7 +91,7 @@ export function emitGoResourceFile(
     for (const op of resourceDef.operations) {
       if (!hasInlineResponse(op)) continue;
       const rootName = registry.lookup(responseKey(op));
-      const fields = (op.returnType as Extract<TypeRef, { kind: "object" }>).fields;
+      const fields = inlineResponseFields(op)!;
       const hoist = hoistInlineObjects(fields, rootName, "basemodel");
       for (const child of hoist.hoisted) {
         emitGoStruct(cb, child.name, child.fields, registry, {
@@ -171,11 +171,7 @@ export function hasInlineBody(op: OperationDef): boolean {
 }
 
 export function hasInlineResponse(op: OperationDef): boolean {
-  return (
-    !op.rawResponse &&
-    op.returnType.kind === "object" &&
-    op.returnType.fields.length > 0
-  );
+  return inlineResponseFields(op) !== undefined;
 }
 
 export function flattenResourcesBottomUp(resource: ResourceDef): ResourceDef[] {

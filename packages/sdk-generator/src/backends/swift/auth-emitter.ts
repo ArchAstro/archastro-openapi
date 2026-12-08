@@ -1,6 +1,7 @@
 import type {
   FieldDef,
   OperationDef,
+  ParamDef,
   SchemaDef,
   SdkSpec,
   TypeRef,
@@ -12,6 +13,8 @@ import {
   uniqueSwiftMemberNames,
 } from "./identifiers.js";
 import { docLines, emitDocComment } from "./model-emitter.js";
+import { emitQueryAppend } from "./resource-emitter.js";
+import { typeRefToSwift, unwrapOptional } from "./type-map.js";
 
 /**
  * Generate the Swift AuthClient from auth-tagged operations.
@@ -81,6 +84,8 @@ interface TokenFieldInfo {
 export interface SwiftAuthParam {
   name: string;
   originalName: string;
+  /** Set for query params, which go in the query string, never a GET body. */
+  queryParam?: ParamDef;
   required: boolean;
   description?: string;
 }
@@ -142,7 +147,8 @@ export function extractSwiftAuthInputParams(op: OperationDef): SwiftAuthParam[] 
 
   for (const p of op.queryParams) {
     entries.push({
-      originalName: p.name,
+      originalName: p.wireName ?? p.name,
+      queryParam: p,
       required: p.required,
       description: p.description,
     });
@@ -189,17 +195,23 @@ function emitAuthMethod(
   const optionalParams = params.filter((p) => !p.required);
   const sorted = [...requiredParams, ...optionalParams];
 
-  const sig = sorted
-    .map((p) => (p.required ? `${p.name}: String` : `${p.name}: String? = nil`))
-    .join(", ");
+  const sig = sorted.map(swiftAuthParamDecl).join(", ");
+  const queryParams = sorted.filter((p) => p.queryParam);
+  const bodyParams = sorted.filter((p) => !p.queryParam);
 
   emitDocComment(cb, [op.summary, op.description].flatMap(docLines).join("\n"));
   cb.block(
     `public func ${methodName}(${sig}) async throws -> ${returnType}`,
     () => {
-      if (sorted.length > 0) {
+      if (queryParams.length > 0) {
+        cb.line("var query: [(String, String)] = []");
+        for (const p of queryParams) {
+          emitQueryAppend(cb, p.queryParam!, p.name, swiftString(p.originalName));
+        }
+      }
+      if (bodyParams.length > 0) {
         cb.line("var body: [String: JSONValue] = [:]");
-        for (const p of sorted) {
+        for (const p of bodyParams) {
           if (p.required) {
             cb.line(`body[${swiftString(p.originalName)}] = .string(${p.name})`);
           } else {
@@ -213,7 +225,8 @@ function emitAuthMethod(
       }
 
       const args = [swiftString(op.path), `method: ${swiftString(op.method)}`];
-      if (sorted.length > 0) args.push("body: body");
+      if (bodyParams.length > 0) args.push("body: body");
+      if (queryParams.length > 0) args.push("query: query");
       cb.line(`let data: JSONValue = try await http.request(${args.join(", ")})`);
 
       if (hasTokenReturn) {
@@ -237,4 +250,14 @@ function emitAuthMethod(
       }
     }
   );
+}
+
+function swiftAuthParamDecl(p: SwiftAuthParam): string {
+  if (p.queryParam) {
+    const type = p.queryParam.type;
+    return p.required && type.kind !== "optional"
+      ? `${p.name}: ${typeRefToSwift(type)}`
+      : `${p.name}: ${typeRefToSwift(unwrapOptional(type))}? = nil`;
+  }
+  return p.required ? `${p.name}: String` : `${p.name}: String? = nil`;
 }
