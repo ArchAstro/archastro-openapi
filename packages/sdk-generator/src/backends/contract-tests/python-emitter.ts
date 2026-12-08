@@ -2,6 +2,7 @@ import type { SdkSpec } from "../../ast/types.js";
 import { CodeBuilder, generatedHeaderPython } from "../../utils/codegen.js";
 import { snakeCase } from "../../utils/naming.js";
 import { pythonParameterName, uniquePythonParameterNames } from "../python/identifiers.js";
+import { pythonInlineResponseNamesByOpId } from "../python/resource-emitter.js";
 import {
   pythonInlineResponseName,
   pythonResponseShape,
@@ -44,10 +45,11 @@ export function emitPythonContractTests(
     const calls = buildMethodCalls(spec, versionSet, "python");
     restCallCount += calls.length;
     const groups = groupByTopLevelResource(calls);
+    const inlineNames = pythonInlineResponseNamesByOpId(versionSet.resources);
 
     for (const [resourceName, resourceCalls] of groups) {
       const filePath = `${testDir}/${versionSet.version}/test_${snakeCase(resourceName)}.py`;
-      files[filePath] = emitResourceTestFile(resourceName, resourceCalls);
+      files[filePath] = emitResourceTestFile(resourceName, resourceCalls, inlineNames);
     }
   }
 
@@ -190,7 +192,8 @@ function emitPythonStreamTest(cb: CodeBuilder, call: MethodCallInfo): void {
 
 function emitResourceTestFile(
   _resourceName: string,
-  calls: MethodCallInfo[]
+  calls: MethodCallInfo[],
+  inlineNames: ReadonlyMap<string, string>
 ): string {
   const cb = new CodeBuilder("    ");
 
@@ -245,9 +248,9 @@ function emitResourceTestFile(
   cb.line();
 
   for (const call of calls) {
-    emitHappyPathTest(cb, call);
+    emitHappyPathTest(cb, call, inlineNames);
     emitErrorTests(cb, call);
-    emitAsyncHappyPathTest(cb, call);
+    emitAsyncHappyPathTest(cb, call, inlineNames);
     emitAsyncErrorTests(cb, call);
   }
 
@@ -311,7 +314,11 @@ function buildPythonQueryNameMap(call: MethodCallInfo): Map<string, string> {
   return queryNames;
 }
 
-function emitHappyPathTest(cb: CodeBuilder, call: MethodCallInfo): void {
+function emitHappyPathTest(
+  cb: CodeBuilder,
+  call: MethodCallInfo,
+  inlineNames: ReadonlyMap<string, string>
+): void {
   const testName = buildTestName(call, "success");
   const argStr = buildPythonArgs(call);
   const chainPy = call.accessorChain.replace("client.", "");
@@ -322,7 +329,7 @@ function emitHappyPathTest(cb: CodeBuilder, call: MethodCallInfo): void {
   cb.indent();
   cb.line("client = _client()");
   cb.pyBlock("try", () => {
-    emitResultAssertions(cb, call, methodCall);
+    emitResultAssertions(cb, call, methodCall, inlineNames);
   });
   cb.pyBlock("finally", () => {
     cb.line("client.close()");
@@ -342,7 +349,8 @@ function emitHappyPathTest(cb: CodeBuilder, call: MethodCallInfo): void {
 function emitResultAssertions(
   cb: CodeBuilder,
   call: MethodCallInfo,
-  methodCall: string
+  methodCall: string,
+  inlineNames: ReadonlyMap<string, string>
 ): void {
   cb.line(`result = ${methodCall}`);
   switch (pythonResponseShape(call.operation)) {
@@ -357,11 +365,11 @@ function emitResultAssertions(
       if (responseAllowsNull(call.operation.returnType)) {
         cb.line("assert result is None or isinstance(result, BaseModel)");
         cb.line(
-          `assert result is None or type(result).__name__ == "${modelClassName(call)}"`
+          `assert result is None or type(result).__name__ == "${modelClassName(call, inlineNames)}"`
         );
       } else {
         cb.line("assert isinstance(result, BaseModel)");
-        cb.line(`assert type(result).__name__ == "${modelClassName(call)}"`);
+        cb.line(`assert type(result).__name__ == "${modelClassName(call, inlineNames)}"`);
       }
       if (returnTypeHasDataArray(unwrapNullability(call.operation.returnType))) {
         cb.line(
@@ -400,10 +408,13 @@ function emitResultAssertions(
   }
 }
 
-function modelClassName(call: MethodCallInfo): string {
+function modelClassName(call: MethodCallInfo, inlineNames: ReadonlyMap<string, string>): string {
   const ret = unwrapNullability(call.operation.returnType);
   if (ret.kind === "ref") return ret.schema;
-  return pythonInlineResponseName(call.resource.className, call.operation.name);
+  return (
+    inlineNames.get(call.operation.operationId) ??
+    pythonInlineResponseName(call.resource.className, call.operation.name)
+  );
 }
 
 function listItemClassName(call: MethodCallInfo): string {
@@ -450,7 +461,11 @@ function emitErrorTests(cb: CodeBuilder, call: MethodCallInfo): void {
   }
 }
 
-function emitAsyncHappyPathTest(cb: CodeBuilder, call: MethodCallInfo): void {
+function emitAsyncHappyPathTest(
+  cb: CodeBuilder,
+  call: MethodCallInfo,
+  inlineNames: ReadonlyMap<string, string>
+): void {
   const testName = buildAsyncTestName(call, "success");
   const argStr = buildPythonArgs(call);
   const chainPy = call.accessorChain.replace("client.", "");
@@ -462,7 +477,7 @@ function emitAsyncHappyPathTest(cb: CodeBuilder, call: MethodCallInfo): void {
   cb.indent();
   cb.line("client = _async_client()");
   cb.pyBlock("try", () => {
-    emitResultAssertions(cb, call, `await ${methodCall}`);
+    emitResultAssertions(cb, call, `await ${methodCall}`, inlineNames);
   });
   cb.pyBlock("finally", () => {
     cb.line("await client.close()");

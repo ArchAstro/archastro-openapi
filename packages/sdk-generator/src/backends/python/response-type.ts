@@ -110,9 +110,16 @@ function unionRefError(op: OperationDef, ret: TypeRef): "untyped" {
  */
 export function pythonInlineResponseName(
   resourceClassName: string,
-  opName: string
+  opName: string,
+  schemaNames: ReadonlySet<string> = new Set()
 ): string {
-  return `${resourceClassName.replace(/Resource$/, "")}${pascalCase(opName)}Response`;
+  // A hoisted model shares the resource module's namespace with the schema
+  // models it imports, so it must not take a schema's name
+  // (Device + authorization → DeviceAuthorizationResponse, also a schema).
+  const preferred = `${resourceClassName.replace(/Resource$/, "")}${pascalCase(opName)}Response`;
+  let name = preferred;
+  for (let suffix = 2; schemaNames.has(name); suffix++) name = `${preferred}${suffix}`;
+  return name;
 }
 
 function containsRef(ref: TypeRef): boolean {

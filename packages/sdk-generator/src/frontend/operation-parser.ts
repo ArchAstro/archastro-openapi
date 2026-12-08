@@ -226,6 +226,26 @@ function extractBody(
   return {};
 }
 
+/**
+ * Endpoints that accept `fields[]` publish an inline copy of their model
+ * (every field but `id` optional, so a partial response validates) and point
+ * at the model with `x-full-response-schema`. The SDKs keep returning the
+ * named model, as they did before field selection existed; nullability of
+ * the response is kept.
+ */
+function fullResponseSchema(schema: JsonSchema): JsonSchema {
+  const full = (schema as JsonSchema & { "x-full-response-schema"?: JsonSchema })[
+    "x-full-response-schema"
+  ];
+  if (full?.$ref) return schema.nullable ? { ...full, nullable: true } : full;
+  // The pointer sits on each array item and each union variant, not on the
+  // wrapper.
+  if (schema.items) return { ...schema, items: fullResponseSchema(schema.items) };
+  if (schema.anyOf) return { ...schema, anyOf: schema.anyOf.map(fullResponseSchema) };
+  if (schema.oneOf) return { ...schema, oneOf: schema.oneOf.map(fullResponseSchema) };
+  return schema;
+}
+
 function extractSuccessResponse(
   responses: Record<string, ResponseObject> | undefined
 ): { returnType: TypeRef; returnDescription?: string; rawResponse?: boolean } {
@@ -244,7 +264,7 @@ function extractSuccessResponse(
   const jsonContent = successResponse.content["application/json"];
   if (jsonContent?.schema && jsonContent.schema.format !== "binary") {
     return {
-      returnType: jsonSchemaToTypeRef(jsonContent.schema),
+      returnType: jsonSchemaToTypeRef(fullResponseSchema(jsonContent.schema)),
       returnDescription,
     };
   }
