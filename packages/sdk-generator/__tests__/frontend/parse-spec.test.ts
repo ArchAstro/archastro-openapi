@@ -810,3 +810,65 @@ describe("nullable on composite schemas", () => {
     });
   });
 });
+
+describe("x-full-response-schema", () => {
+  // Endpoints that accept `fields[]` publish an inline, mostly-optional copy
+  // of their model plus a pointer to the model. SDKs keep the named model.
+  const inline = (schema: string) => ({
+    type: "object",
+    properties: { id: { type: "string" } },
+    required: ["id"],
+    "x-full-response-schema": { $ref: `#/components/schemas/${schema}` },
+  });
+  const op = (schema: Record<string, unknown>) => ({
+    get: {
+      operationId: `op_${Math.random().toString(36).slice(2)}`,
+      responses: { "200": { description: "ok", content: { "application/json": { schema } } } },
+    },
+  });
+  const ast = parseOpenApiSpec(
+    {
+      openapi: "3.0.0",
+      info: { title: "t", version: "1" },
+      paths: {
+        "/api/v1/widgets/{widget}": op(inline("Widget")),
+        "/api/v1/widgets/{widget}/lease": op({ ...inline("Lease"), nullable: true }),
+        "/api/v1/gadgets": op({ type: "array", items: inline("Gadget") }),
+        "/api/v1/pages": op({ anyOf: [inline("PageA"), inline("PageB")] }),
+      },
+      components: {
+        schemas: Object.fromEntries(
+          ["Widget", "Lease", "Gadget", "PageA", "PageB"].map((n) => [
+            n,
+            { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          ])
+        ),
+      },
+    } as any,
+    { apiBase: "/api", defaultVersion: "v1" }
+  );
+  const ops = ast.resources.flatMap(function all(r): any[] {
+    return [...r.operations, ...r.children.flatMap(all)];
+  });
+  const byPath = (path: string) => ops.find((o) => o.path === path)!.returnType;
+
+  it("returns the named model instead of the inline copy", () => {
+    expect(byPath("/api/v1/widgets/{widget}")).toEqual({ kind: "ref", schema: "Widget" });
+  });
+
+  it("keeps nullability", () => {
+    expect(byPath("/api/v1/widgets/{widget}/lease")).toEqual({
+      kind: "nullable",
+      inner: { kind: "ref", schema: "Lease" },
+    });
+  });
+
+  it("applies to array items and union variants", () => {
+    expect(byPath("/api/v1/gadgets")).toEqual({
+      kind: "array",
+      items: { kind: "ref", schema: "Gadget" },
+    });
+    expect(JSON.stringify(byPath("/api/v1/pages"))).toContain('"schema":"PageA"');
+    expect(JSON.stringify(byPath("/api/v1/pages"))).toContain('"schema":"PageB"');
+  });
+});

@@ -71,7 +71,10 @@ export function emitPythonResourceFile(
 
   // Inline response schemas need Pydantic models so callers get attribute
   // access on the response object instead of dict[str, object].
-  const collectedResponses = collectInlineResponses(allResources);
+  const collectedResponses = collectInlineResponses(
+    allResources,
+    options?.schemaImports ? collectSchemaRefs(allResources) : new Set()
+  );
   const responseEmitOrder: Array<{ kind: "basemodel"; name: string; fields: FieldDef[]; description?: string }> = [];
   for (const group of collectedResponses) {
     const hoist = hoistInlineObjects(group.fields, group.name, "basemodel");
@@ -245,7 +248,29 @@ interface InlineResponseGroup {
  * Empty objects (`{type: "object"}` with no properties) stay as
  * `dict[str, object]` — there is nothing to put on the model.
  */
-function collectInlineResponses(resources: ResourceDef[]): InlineResponseGroup[] {
+/**
+ * Hoisted inline-response model name for every operation, keyed by
+ * operationId. Each top-level resource is one module, and a hoisted name
+ * avoids the schema models that module imports. The contract-test emitter
+ * uses this so its type-name assertions match the generated classes.
+ */
+export function pythonInlineResponseNamesByOpId(
+  topLevelResources: ResourceDef[]
+): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const resource of topLevelResources) {
+    const all = flattenResourcesBottomUp(resource);
+    for (const group of collectInlineResponses(all, collectSchemaRefs(all))) {
+      names.set(group.operationId, group.name);
+    }
+  }
+  return names;
+}
+
+function collectInlineResponses(
+  resources: ResourceDef[],
+  schemaNames: ReadonlySet<string>
+): InlineResponseGroup[] {
   const groups: InlineResponseGroup[] = [];
   for (const resource of resources) {
     for (const op of resource.operations) {
@@ -253,7 +278,7 @@ function collectInlineResponses(resources: ResourceDef[]): InlineResponseGroup[]
       if (fields) {
         groups.push({
           operationId: op.operationId,
-          name: pythonInlineResponseName(resource.className, op.name),
+          name: pythonInlineResponseName(resource.className, op.name, schemaNames),
           fields,
           description: op.returnDescription ?? op.summary,
         });
